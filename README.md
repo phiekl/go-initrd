@@ -1,0 +1,137 @@
+<!--
+SPDX-FileCopyrightText: 2026 Philip Eklöf
+
+SPDX-License-Identifier: MIT
+-->
+
+# go-initrd
+
+`pxy.se/go/initrd` is a Go library for reading Linux initramfs images. Use it
+to inspect the cpio archives they hold.
+
+An image can contain a mix of uncompressed archives and compressed streams,
+with zero padding between them. The library supports bzip2, gzip, legacy
+lz4, lzma, lzo, xz and zstd. It can also recover archives from some images
+that Linux rejects. See [Differences from Linux](#differences-from-linux).
+
+## Example
+
+List the archives in an initrd in order. `initrd.Read` takes an `io.ReaderAt`,
+its size and a function that provides temporary storage for each compressed
+part. Keep the input and temporary files open while using the archives.
+
+```go
+import (
+	"context"
+	"fmt"
+	"os"
+
+	"pxy.se/go/initrd"
+)
+
+func listArchives(ctx context.Context, path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+
+	var temps []*os.File
+	defer func() {
+		for _, temp := range temps {
+			temp.Close()
+			os.Remove(temp.Name())
+		}
+	}()
+
+	image, err := initrd.Read(ctx, f, info.Size(), func() (initrd.Temp, error) {
+		temp, err := os.CreateTemp("", "initrd-*")
+		if err != nil {
+			return nil, err
+		}
+		temps = append(temps, temp)
+		return temp, nil
+	})
+	if err != nil {
+		return err
+	}
+	for n, archive := range image.Archives() {
+		fmt.Printf("Archive %d: %d entries\n", n, len(archive.Entries))
+	}
+	return nil
+}
+```
+
+## Packages
+
+- `initrd` splits an image into parts and archives. It reports distinct
+  errors for lz4 data of the frame format and filesystem images that Linux
+  would mount as RAM disks.
+- `cpio` reads the newc, crc and odc formats, and writes newc and crc. It
+  reads names, padding and trailers as Linux does.
+- `lzo` reads and writes lzop data, the lzo format Linux takes.
+
+## Differences from Linux
+
+The library can recover data in several cases where Linux stops unpacking.
+
+- An archive continued in the next stream of the same compression is read
+  whole, even if the first stream ends partway through a header's magic
+  bytes. Linux fails at the end of the first stream with "junk at the end
+  of compressed archive".
+- An uncompressed archive may start at any offset. Linux takes only those
+  at multiples of 4 from the start of the initrd or of the decompressed
+  data, and fails at others.
+- The library reads odc archives and any archives that follow them. Linux
+  stops at the first odc header.
+
+Header fields of newc and crc must be hex digits throughout, as current
+Linux requires ("damaged header"). Older Linux read each up to its first
+other character, and unpacked images that fail here. Those of odc, which
+Linux doesn't unpack at all, must be octal digits throughout.
+
+## Input and temporary storage
+
+The library opens no files. A restricted process can open its input and
+temporary files before applying its restrictions, then supply them to
+`Read`. The caller owns the temporary storage and closes it even if `Read`
+fails.
+
+## Stream boundaries
+
+The reader finds the end of each compressed stream, then skips any zero
+padding before looking for the next part. `TestDecompressEnd` checks the
+exact end offsets.
+
+- gzip and lzma read through `io.ByteReader` without consuming later data.
+  xz reads one extra byte to check for trailing data, which `xzReader`
+  unreads. The standard bzip2 reader continues into later streams and reads
+  two bytes before rejecting other data. `bzip2Source` stops before another
+  stream and keeps those bytes for unreading.
+- lzop reads exactly one stream. zstd and legacy lz4 need separate parsers,
+  `zstdFrameEnd` and `lz4LegacyEnd`, to bound their readers. Legacy lz4 ends
+  at the end of the data or at zero padding.
+
+## Testing
+
+```
+make test
+make vet
+INITRD_REQUIRE_TOOLS=1 make test
+make fuzz                    # each target for FUZZTIME, default 10s
+```
+
+Tests compare with GNU cpio, bzip2, gzip, lz4, lzma/xz, lzop and zstd, and
+use mke2fs and mksquashfs to generate RAM disk images. Tests that need a
+missing external tool are skipped, unless `INITRD_REQUIRE_TOOLS=1` is set,
+as it is in CI.
+
+## Conventions
+
+Copy code only when no suitable dependency exists, as with lzo, and keep its
+copyright notices and license. Return errors for expected failures. A panic
+means there is a bug.

@@ -1,0 +1,238 @@
+// SPDX-FileCopyrightText: 2026 Philip Eklöf
+//
+// SPDX-License-Identifier: MIT
+
+// Package initrd reads Linux initramfs images, i.e. any mix of uncompressed
+// cpio archives and compressed streams of cpio archives, optionally zero
+// padded, as Linux accepts (see init/initramfs.c).
+package initrd
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+
+	"pxy.se/go/initrd/cpio"
+)
+
+// Part is an uncompressed cpio archive or a compressed stream (of archives) of
+// an initrd.
+type Part struct {
+	Offset int64
+	Size   int64
+	// Compression is empty for an uncompressed archive.
+	Compression      string
+	UncompressedSize int64
+	// Archives are the archives of the part. Their offsets are in the
+	// decompressed data for compressed parts.
+	Archives []*cpio.Archive
+}
+
+// Initrd is a parsed initrd. Its archives' data is read from where Read
+// read it, and the temporaries of its compressed parts.
+type Initrd struct {
+	Size  int64
+	Parts []Part
+}
+
+// Archives returns all archives of the initrd, in order.
+func (i *Initrd) Archives() []*cpio.Archive {
+	var archives []*cpio.Archive
+	for _, p := range i.Parts {
+		archives = append(archives, p.Archives...)
+	}
+	return archives
+}
+
+// Temp is where a compressed part is decompressed to, written from its
+// start, and read from then, as long as the part's archives are.
+type Temp interface {
+	io.Writer
+	io.ReaderAt
+}
+
+// Read parses the initrd in r, which has the given size. Each compressed
+// part is decompressed to a temporary newTemp returns, which the caller
+// owns, as the part's archives read from it, and closes, also of a Read
+// that fails. They are made and written one at a time. It stops with the
+// cause of ctx once ctx is done.
+func Read(ctx context.Context, r io.ReaderAt, size int64, newTemp func() (Temp, error)) (*Initrd, error) {
+	i := &Initrd{Size: size}
+	offset := int64(0)
+	for {
+		if err := context.Cause(ctx); err != nil {
+			return nil, err
+		}
+		typ, off, err := identify(ctx, r, size, offset)
+		if err != nil {
+			return nil, err
+		}
+		switch typ {
+		case "":
+			// Not of a context done once all was read.
+			if err := context.Cause(ctx); err != nil {
+				return nil, err
+			}
+			return i, nil
+		case "cpio":
+			a, err := readArchive(ctx, r, size, off)
+			if err != nil {
+				return nil, fmt.Errorf("cpio archive at offset %d: %w", off, err)
+			}
+			i.Parts = append(i.Parts, Part{
+				Offset:           off,
+				Size:             a.Size,
+				UncompressedSize: a.Size,
+				Archives:         []*cpio.Archive{a},
+			})
+			offset = off + a.Size
+		default:
+			part, err := readCompressed(ctx, r, size, off, typ, newTemp)
+			if err != nil {
+				return nil, fmt.Errorf("%s data at offset %d: %w", typ, off, err)
+			}
+			i.Parts = append(i.Parts, *part)
+			offset = part.Offset + part.Size
+		}
+	}
+}
+
+// readArchive reads the archive at the given offset of r, which has the
+// given size, as cpio.Read does, but stops with the cause of ctx once ctx is
+// done, also in long zero padding. The archive then reads from r as it is.
+func readArchive(ctx context.Context, r io.ReaderAt, size, offset int64) (*cpio.Archive, error) {
+	cr := &contextReaderAt{ctx: ctx, r: r}
+	a, err := cpio.Read(cr, size, offset)
+	cr.ctx = nil
+	if err != nil {
+		// As cpio.Read takes errors of reading in an entry for its end.
+		if cause := context.Cause(ctx); cause != nil {
+			return nil, cause
+		}
+	}
+	return a, err
+}
+
+// contextReaderAt reads r, failing with the cause of ctx once ctx is done,
+// if ctx is set.
+type contextReaderAt struct {
+	ctx context.Context
+	r   io.ReaderAt
+}
+
+func (c *contextReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if c.ctx != nil {
+		if err := context.Cause(c.ctx); err != nil {
+			return 0, err
+		}
+	}
+	return c.r.ReadAt(p, off)
+}
+
+// cpioMagic is the start of the magic of cpio headers of every format.
+const cpioMagic = "07070"
+
+// sizedTemp counts what is written to a Temp, as its size.
+type sizedTemp struct {
+	Temp
+	size int64
+}
+
+func (t *sizedTemp) Write(p []byte) (int, error) {
+	n, err := t.Temp.Write(p)
+	t.size += int64(n)
+	return n, err
+}
+
+// readCompressed decompresses the compressed stream at the given offset of r,
+// which has the given size, into a temporary, and reads its archives. A cpio
+// archive may continue in the following streams of the same compression (as
+// when parts of it are compressed separately), so these are also
+// decompressed until the archives are whole, though Linux fails at the end
+// of the first.
+func readCompressed(ctx context.Context, r io.ReaderAt, size, offset int64, compression string, newTemp func() (Temp, error)) (*Part, error) {
+	t, err := newTemp()
+	if err != nil {
+		return nil, err
+	}
+	tmp := &sizedTemp{Temp: t}
+
+	start := offset
+	var end int64
+	// Where the archives decompressed are whole up to, for checking for a
+	// truncated one to only read on from there.
+	whole := int64(0)
+	for {
+		if end, err = Decompress(ctx, r, size, offset, compression, tmp); err != nil {
+			return nil, err
+		}
+		var truncated bool
+		if truncated, whole = truncatedAtEnd(ctx, tmp, tmp.size, whole); !truncated {
+			break
+		}
+		typ, next, err := identify(ctx, r, size, end)
+		if err != nil || typ != compression {
+			break
+		}
+		offset = next
+	}
+
+	part := &Part{
+		Offset:           start,
+		Size:             end - start,
+		Compression:      compression,
+		UncompressedSize: tmp.size,
+	}
+
+	pos := int64(0)
+	for {
+		if err := context.Cause(ctx); err != nil {
+			return nil, err
+		}
+		typ, off, err := identify(ctx, tmp, tmp.size, pos)
+		if err != nil {
+			return nil, fmt.Errorf("decompressed data: %w", err)
+		}
+		if typ == "" {
+			return part, nil
+		}
+		if typ != "cpio" {
+			return nil, fmt.Errorf("unexpected %s data at offset %d of the decompressed data", typ, off)
+		}
+		a, err := readArchive(ctx, tmp, tmp.size, off)
+		if err != nil {
+			return nil, fmt.Errorf("cpio archive at offset %d of the decompressed data: %w", off, err)
+		}
+		part.Archives = append(part.Archives, a)
+		pos = off + a.Size
+	}
+}
+
+// truncatedAtEnd returns whether the cpio archives (and zero padding) of r,
+// which has the given size, from pos, where they are whole up to, end with
+// a truncated archive, also one of only the start of its magic, and then
+// where they are whole up to.
+func truncatedAtEnd(ctx context.Context, r io.ReaderAt, size, pos int64) (bool, int64) {
+	for {
+		typ, off, err := identify(ctx, r, size, pos)
+		if err != nil && size-off < int64(len(cpioMagic)) {
+			start := make([]byte, size-off)
+			if n, _ := r.ReadAt(start, off); n == len(start) && bytes.HasPrefix([]byte(cpioMagic), start) {
+				return true, off
+			}
+		}
+		if err != nil || typ != "cpio" {
+			return false, pos
+		}
+		a, err := readArchive(ctx, r, size, off)
+		if t, ok := errors.AsType[*cpio.TruncatedError](err); ok {
+			return true, t.Whole
+		}
+		if err != nil {
+			return false, pos
+		}
+		pos = off + a.Size
+	}
+}
