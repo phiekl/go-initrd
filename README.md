@@ -7,7 +7,8 @@ SPDX-License-Identifier: MIT
 # go-initrd
 
 `pxy.se/go/initrd` is a Go library for reading Linux initramfs images. Use it
-to inspect the cpio archives they hold.
+to inspect individual cpio archives or unpack them into a directory tree as
+Linux does at boot.
 
 An image can contain a mix of uncompressed archives and compressed streams,
 with zero padding between them. The library supports bzip2, gzip, legacy
@@ -74,6 +75,13 @@ func listArchives(ctx context.Context, path string) error {
 - `cpio` reads the newc, crc and odc formats, and writes newc and crc. It
   reads names, padding and trailers as Linux does.
 - `lzo` reads and writes lzop data, the lzo format Linux takes.
+- `unpack` applies archive entries to a directory tree as Linux unpacks them
+  into its rootfs. It resolves each path anew, following parent symlinks, and
+  removes existing entries of a different type. A trailer resets hard link
+  matching, and directory mtimes are set at the end. By default it skips
+  entries whose parents are missing. Set `CreateParents` to create those
+  directories. `Tree` implements `FS` in memory and reads file contents from
+  the original archives. Callers can implement `FS` for a directory on disk.
 
 ## Differences from Linux
 
@@ -100,6 +108,9 @@ The library opens no files. A restricted process can open its input and
 temporary files before applying its restrictions, then supply them to
 `Read`. The caller owns the temporary storage and closes it even if `Read`
 fails.
+
+`unpack.Unpacker.Unpack` keeps its context in the `unpack.Data` for each
+file. Keep that context active until you finish reading from the tree.
 
 ## Stream boundaries
 
