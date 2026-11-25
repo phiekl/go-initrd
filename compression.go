@@ -164,6 +164,18 @@ func (r contextReader) Read(p []byte) (int, error) {
 	return r.r.Read(p)
 }
 
+// NewReader returns a reader of the stream of the given compression (one of
+// Compressions) r starts with, decompressed, as to tell what's in it by its
+// start: unlike Decompress, it doesn't find where the stream ends, and may
+// read beyond it.
+func NewReader(r io.Reader, compression string) (io.ReadCloser, error) {
+	c, err := getCodec(compression)
+	if err != nil {
+		return nil, err
+	}
+	return c.newReader(bufio.NewReader(r))
+}
+
 // Decompress decompresses the single stream of the given compression (one
 // of Compressions) at the given offset of r, which has the given size,
 // writing the data to w. It returns the offset of the end of the stream,

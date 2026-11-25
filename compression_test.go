@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"io"
 	"testing"
 )
 
@@ -62,6 +63,36 @@ func TestDecompressEnd(t *testing.T) {
 				t.Error("truncated stream decompressed")
 			}
 		})
+	}
+}
+
+// TestNewReader checks that the start of each compression's stream is read
+// as it is, without the rest of the stream, of more than an lz4 block.
+func TestNewReader(t *testing.T) {
+	for _, compression := range Compressions() {
+		t.Run(compression, func(t *testing.T) {
+			// Of incompressible data, of more than lz4's legacy blocks, and
+			// lzma's dictionary, which its reader fills before giving any,
+			// of 8 MiB.
+			data := make([]byte, 1<<20)
+			if compression == "lz4" || compression == "lzma" {
+				data = make([]byte, 9<<20)
+			}
+			rand.Read(data)
+			stream := compressed(t, compression, data)
+			z, err := NewReader(bytes.NewReader(stream[:len(stream)*9/10]), compression)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer z.Close()
+			start := make([]byte, 100)
+			if _, err := io.ReadFull(z, start); err != nil || !bytes.Equal(start, data[:100]) {
+				t.Errorf("got %q, %v", start, err)
+			}
+		})
+	}
+	if _, err := NewReader(bytes.NewReader(nil), "foo"); err == nil {
+		t.Error("foo: got no error")
 	}
 }
 
