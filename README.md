@@ -82,6 +82,10 @@ func listArchives(ctx context.Context, path string) error {
   entries whose parents are missing. Set `CreateParents` to create those
   directories. `Tree` implements `FS` in memory and reads file contents from
   the original archives. Callers can implement `FS` for a directory on disk.
+- `kernelmodel` models Linux's `init/initramfs.c` independently of the other
+  packages, for tests to check unpacking against. It finds the ends of
+  compressed streams in its own way, and runs lzop, lz4 and zstd to
+  decompress streams of those formats.
 
 ## Differences from Linux
 
@@ -140,6 +144,10 @@ Tests compare with GNU cpio, bzip2, gzip, lz4, lzma/xz, lzop and zstd, and
 use mke2fs and mksquashfs to generate RAM disk images. Tests that need a
 missing external tool are skipped, unless `INITRD_REQUIRE_TOOLS=1` is set,
 as it is in CI.
+
+Tests check `unpack` against `kernelmodel` with fixed inputs. `FuzzModel`
+generates images Linux accepts, with repeated and replaced entries, hard
+links, symlinks, devices and multiple archives, compressed or uncompressed.
 
 ## Conventions
 
