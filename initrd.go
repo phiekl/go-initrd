@@ -35,6 +35,9 @@ type Part struct {
 type Initrd struct {
 	Size  int64
 	Parts []Part
+	// StoppedAtODC is whether reading stopped at an archive of the odc
+	// format (see Options.StopAtODC), after the archives of Parts.
+	StoppedAtODC bool
 }
 
 // Archives returns all archives of the initrd, in order.
@@ -53,12 +56,26 @@ type Temp interface {
 	io.ReaderAt
 }
 
+// Options are the options of ReadWith.
+type Options struct {
+	// StopAtODC makes ReadWith return the archives before the first of the
+	// odc format, as Linux stops unpacking there, and set
+	// Initrd.StoppedAtODC. A compressed stream holding one is still
+	// decompressed whole, and its errors still fail ReadWith.
+	StopAtODC bool
+}
+
 // Read parses the initrd in r, which has the given size. Each compressed
 // part is decompressed to a temporary newTemp returns, which the caller
 // owns, as the part's archives read from it, and closes, also of a Read
 // that fails. They are made and written one at a time. It stops with the
 // cause of ctx once ctx is done.
 func Read(ctx context.Context, r io.ReaderAt, size int64, newTemp func() (Temp, error)) (*Initrd, error) {
+	return ReadWith(ctx, r, size, newTemp, Options{})
+}
+
+// ReadWith is Read with the given options.
+func ReadWith(ctx context.Context, r io.ReaderAt, size int64, newTemp func() (Temp, error), opts Options) (*Initrd, error) {
 	i := &Initrd{Size: size}
 	offset := int64(0)
 	for {
@@ -77,6 +94,10 @@ func Read(ctx context.Context, r io.ReaderAt, size int64, newTemp func() (Temp, 
 			}
 			return i, nil
 		case "cpio":
+			if opts.StopAtODC && isODC(r, off) {
+				i.StoppedAtODC = true
+				return i, nil
+			}
 			a, err := readArchive(ctx, r, size, off)
 			if err != nil {
 				return nil, fmt.Errorf("cpio archive at offset %d: %w", off, err)
@@ -89,11 +110,15 @@ func Read(ctx context.Context, r io.ReaderAt, size int64, newTemp func() (Temp, 
 			})
 			offset = off + a.Size
 		default:
-			part, err := readCompressed(ctx, r, size, off, typ, newTemp)
+			part, odc, err := readCompressed(ctx, r, size, off, typ, newTemp, opts)
 			if err != nil {
 				return nil, fmt.Errorf("%s data at offset %d: %w", typ, off, err)
 			}
 			i.Parts = append(i.Parts, *part)
+			if odc {
+				i.StoppedAtODC = true
+				return i, nil
+			}
 			offset = part.Offset + part.Size
 		}
 	}
@@ -134,6 +159,14 @@ func (c *contextReaderAt) ReadAt(p []byte, off int64) (int, error) {
 // cpioMagic is the start of the magic of cpio headers of every format.
 const cpioMagic = "07070"
 
+// isODC returns whether the cpio header at offset of r is of the odc
+// format.
+func isODC(r io.ReaderAt, offset int64) bool {
+	magic := make([]byte, 6)
+	n, _ := r.ReadAt(magic, offset)
+	return string(magic[:n]) == "070707"
+}
+
 // sizedTemp counts what is written to a Temp, as its size.
 type sizedTemp struct {
 	Temp
@@ -151,11 +184,12 @@ func (t *sizedTemp) Write(p []byte) (int, error) {
 // archive may continue in the following streams of the same compression (as
 // when parts of it are compressed separately), so these are also
 // decompressed until the archives are whole, though Linux fails at the end
-// of the first.
-func readCompressed(ctx context.Context, r io.ReaderAt, size, offset int64, compression string, newTemp func() (Temp, error)) (*Part, error) {
+// of the first. With opts.StopAtODC, the archives end at one of the odc
+// format, and it returns whether they did.
+func readCompressed(ctx context.Context, r io.ReaderAt, size, offset int64, compression string, newTemp func() (Temp, error), opts Options) (*Part, bool, error) {
 	t, err := newTemp()
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	tmp := &sizedTemp{Temp: t}
 
@@ -166,7 +200,7 @@ func readCompressed(ctx context.Context, r io.ReaderAt, size, offset int64, comp
 	whole := int64(0)
 	for {
 		if end, err = Decompress(ctx, r, size, offset, compression, tmp); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		var truncated bool
 		if truncated, whole = truncatedAtEnd(ctx, tmp, tmp.size, whole); !truncated {
@@ -189,21 +223,24 @@ func readCompressed(ctx context.Context, r io.ReaderAt, size, offset int64, comp
 	pos := int64(0)
 	for {
 		if err := context.Cause(ctx); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		typ, off, err := identify(ctx, tmp, tmp.size, pos)
 		if err != nil {
-			return nil, fmt.Errorf("decompressed data: %w", err)
+			return nil, false, fmt.Errorf("decompressed data: %w", err)
 		}
 		if typ == "" {
-			return part, nil
+			return part, false, nil
 		}
 		if typ != "cpio" {
-			return nil, fmt.Errorf("unexpected %s data at offset %d of the decompressed data", typ, off)
+			return nil, false, fmt.Errorf("unexpected %s data at offset %d of the decompressed data", typ, off)
+		}
+		if opts.StopAtODC && isODC(tmp, off) {
+			return part, true, nil
 		}
 		a, err := readArchive(ctx, tmp, tmp.size, off)
 		if err != nil {
-			return nil, fmt.Errorf("cpio archive at offset %d of the decompressed data: %w", off, err)
+			return nil, false, fmt.Errorf("cpio archive at offset %d of the decompressed data: %w", off, err)
 		}
 		part.Archives = append(part.Archives, a)
 		pos = off + a.Size

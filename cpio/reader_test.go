@@ -113,6 +113,34 @@ func TestReadODC(t *testing.T) {
 	}
 }
 
+// TestReadFormatChange checks that a switch between odc and newc or crc ends
+// an archive without a trailer, both ways, as Linux takes each header's magic
+// on its own, and that newc and crc mix in one archive.
+func TestReadFormatChange(t *testing.T) {
+	for desc, c := range map[string]struct {
+		first, second []byte
+	}{
+		"odc after newc": {newcEntry("a", 0o100644, []byte("x")), odcEntry("o", 0o100644, nil)},
+		"newc after odc": {odcEntry("o", 0o100644, []byte("xyz")), newcEntry("a", 0o100644, nil)},
+	} {
+		data := slices.Concat(c.first, c.second)
+		a, err := Read(bytes.NewReader(data), int64(len(data)), 0)
+		if err != nil {
+			t.Fatalf("%s: %v", desc, err)
+		}
+		if len(a.Entries) != 1 || a.Size != int64(len(c.first)) || a.Trailer {
+			t.Errorf("%s: %d entries, size %d, trailer %v", desc, len(a.Entries), a.Size, a.Trailer)
+		}
+	}
+	// Of newc and crc, it's one archive.
+	crc := newcEntry("c", 0o100644, nil)
+	copy(crc, "070702")
+	data := slices.Concat(newcEntry("a", 0o100644, nil), crc)
+	if a, err := Read(bytes.NewReader(data), int64(len(data)), 0); err != nil || len(a.Entries) != 2 {
+		t.Errorf("newc and crc: %+v, %v", a, err)
+	}
+}
+
 // TestReadTruncatedWhole checks that a *TruncatedError of an archive
 // truncated in an entry gives where the entries before it end, from where
 // it reads as from the archive's start once whole.

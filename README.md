@@ -100,7 +100,9 @@ The library can recover data in several cases where Linux stops unpacking.
   at multiples of 4 from the start of the initrd or of the decompressed
   data, and fails at others.
 - The library reads odc archives and any archives that follow them. Linux
-  stops at the first odc header.
+  stops at the first odc header. To return only the archives before it, call
+  `ReadWith` with `Options.StopAtODC` set. If the header is inside a compressed
+  stream, the stream is still decompressed in full.
 
 Header fields of newc and crc must be hex digits throughout, as current
 Linux requires ("damaged header"). Older Linux read each up to its first

@@ -282,7 +282,9 @@ func skipZeros(r io.ReaderAt, size, offset int64) (int64, error) {
 // up to its trailer entry, or else, as Linux takes the trailer to be
 // optional, up to the last entry followed by what isn't an entry (as
 // compressed data, or the end). Zero padding after entries is skipped, as
-// Linux does (do_reset()). It returns a *TruncatedError if the archive is
+// Linux does (do_reset()). Without a trailer, a switch between odc and newc
+// or crc also ends it, as Linux takes each header's magic on its own, and
+// stops at an odc header. It returns a *TruncatedError if the archive is
 // truncated, and a *HeaderError for invalid headers. It takes no context,
 // and reads all of a run of zero padding. To stop it sooner, give an r that
 // fails once canceled.
@@ -316,6 +318,11 @@ func Read(r io.ReaderAt, size, offset int64) (*Archive, error) {
 			}
 			if a.Format != FormatODC && (next-offset)%4 != 0 {
 				return nil, &HeaderError{Offset: next, Reason: "not 4-byte aligned after zero padding"}
+			}
+			magic := make([]byte, 6)
+			if n, _ := r.ReadAt(magic, next); n == len(magic) && (string(magic) == "070707") != (a.Format == FormatODC) {
+				a.Size = pos - offset
+				return a, nil
 			}
 			pos = next
 		}

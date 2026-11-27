@@ -236,6 +236,42 @@ func TestReadErrors(t *testing.T) {
 	}
 }
 
+// TestReadStopAtODC checks that with Options.StopAtODC, reading stops at
+// an archive of the odc format, uncompressed or in a compressed part,
+// keeping the archives before it, unread as what follows, and that Read
+// reads past it.
+func TestReadStopAtODC(t *testing.T) {
+	odc := []byte(fmt.Sprintf("070707%06o%06o%06o%06o%06o%06o%06o%011o%06o%011o%s\x00", 0, 1, 0o100644, 0, 0, 1, 0, 0, len(cpio.Trailer)+1, 0, cpio.Trailer))
+	early, late := archive(t, "a", "x"), archive(t, "b", "y")
+	// Of an entry "b" of "y", without a trailer, which the odc archive
+	// follows as more entries would.
+	open := []byte(fmt.Sprintf("070701%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X%08Xb\x00y\x00\x00\x00", 1, 0o100644, 0, 0, 1, 0, 1, 0, 0, 0, 0, 2, 0))
+	for desc, data := range map[string][]byte{
+		"uncompressed":           slices.Concat(early, odc, []byte("junk")),
+		"compressed":             slices.Concat(early, gzipped(t, slices.Concat(late, odc, []byte("junk")))),
+		"after no trailer":       slices.Concat(early, open, odc, []byte("junk")),
+		"compressed, no trailer": slices.Concat(early, gzipped(t, slices.Concat(open, odc, []byte("junk")))),
+	} {
+		i, err := ReadWith(context.Background(), bytes.NewReader(data), int64(len(data)), newMemTemp, Options{StopAtODC: true})
+		if err != nil {
+			t.Fatalf("%s: %v", desc, err)
+		}
+		want := []string{"a=x"}
+		if desc != "uncompressed" {
+			want = append(want, "b=y")
+		}
+		if got := names(t, i); !i.StoppedAtODC || !slices.Equal(got, want) {
+			t.Errorf("%s: stopped %v, got %q", desc, i.StoppedAtODC, got)
+		}
+		if _, err := read(data); err == nil {
+			t.Errorf("%s: read past the odc archive without an error", desc)
+		}
+	}
+	if i := mustRead(t, early, odc, late); i.StoppedAtODC || len(i.Archives()) != 3 {
+		t.Errorf("without the option: stopped %v, %d archives", i.StoppedAtODC, len(i.Archives()))
+	}
+}
+
 func TestReadEmpty(t *testing.T) {
 	if i := mustRead(t, make([]byte, 1000)); len(i.Parts) != 0 {
 		t.Errorf("got %+v", i.Parts)
