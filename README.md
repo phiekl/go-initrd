@@ -71,7 +71,8 @@ func listArchives(ctx context.Context, path string) error {
 
 - `initrd` splits an image into parts and archives. It reports distinct
   errors for lz4 data of the frame format and filesystem images that Linux
-  would mount as RAM disks.
+  would mount as RAM disks. `ArchiveSet` selects archives by their numbers,
+  counted from 0, with expressions such as `1`, `0,2`, `2-` or `-3`.
 - `cpio` reads the newc, crc and odc formats, and writes newc and crc. It
   reads names, padding and trailers as Linux does.
 - `lzo` reads and writes lzop data, the lzo format Linux takes.
