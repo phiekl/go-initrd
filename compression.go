@@ -7,6 +7,7 @@ package initrd
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"context"
 	"encoding/binary"
@@ -14,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"slices"
 
 	"pxy.se/go/compress/bzip2"
@@ -26,9 +28,10 @@ import (
 
 // A codec decompresses one compression format.
 type codec struct {
-	// newReader decodes one stream. Unless end is set, it must not consume
-	// bytes after that stream.
-	newReader func(r *bufio.Reader) (io.ReadCloser, error)
+	// newReader decodes one stream, of a dictionary or window no larger
+	// than maxWindow allows (see Options.MaxWindow). Unless end is set, it
+	// must not consume bytes after that stream.
+	newReader func(r *bufio.Reader, maxWindow int64) (io.ReadCloser, error)
 	// end bounds readers that read ahead. It returns the end offset of the
 	// stream starting at offset in r, whose total size is size.
 	end func(r io.ReaderAt, size, offset int64) (int64, error)
@@ -37,14 +40,14 @@ type codec struct {
 // codecs are the supported compressions: all those Linux supports.
 var codecs = map[string]codec{
 	"bzip2": {
-		newReader: func(r *bufio.Reader) (io.ReadCloser, error) {
+		newReader: func(r *bufio.Reader, maxWindow int64) (io.ReadCloser, error) {
 			zr := bzip2.NewReader(r)
 			zr.Multistream(false)
 			return io.NopCloser(zr), nil
 		},
 	},
 	"gzip": {
-		newReader: func(r *bufio.Reader) (io.ReadCloser, error) {
+		newReader: func(r *bufio.Reader, maxWindow int64) (io.ReadCloser, error) {
 			zr, err := gzip.NewReader(r)
 			if err != nil {
 				return nil, err
@@ -55,7 +58,7 @@ var codecs = map[string]codec{
 		},
 	},
 	"lz4": {
-		newReader: func(r *bufio.Reader) (io.ReadCloser, error) {
+		newReader: func(r *bufio.Reader, maxWindow int64) (io.ReadCloser, error) {
 			zr := lz4.NewReader(r)
 			zr.Multistream(false)
 			return io.NopCloser(zr), nil
@@ -63,7 +66,7 @@ var codecs = map[string]codec{
 		end: lz4LegacyEnd,
 	},
 	"lzo": {
-		newReader: func(r *bufio.Reader) (io.ReadCloser, error) {
+		newReader: func(r *bufio.Reader, maxWindow int64) (io.ReadCloser, error) {
 			zr, err := lzo.NewReader(r)
 			if err != nil {
 				return nil, err
@@ -72,8 +75,13 @@ var codecs = map[string]codec{
 		},
 	},
 	"lzma": {
-		newReader: func(r *bufio.Reader) (io.ReadCloser, error) {
-			zr, err := lzma.NewReader(r)
+		newReader: func(r *bufio.Reader, maxWindow int64) (io.ReadCloser, error) {
+			// Of zero, lzma's own default limit.
+			var c lzma.ReaderConfig
+			if maxWindow > 0 {
+				c.DictCap = cmp.Or(dictCap(maxWindow), maxDictCap)
+			}
+			zr, err := c.NewReader(r)
 			if err != nil {
 				return nil, err
 			}
@@ -81,8 +89,8 @@ var codecs = map[string]codec{
 		},
 	},
 	"xz": {
-		newReader: func(r *bufio.Reader) (io.ReadCloser, error) {
-			zr, err := xz.ReaderConfig{SingleStream: true}.NewReader(r)
+		newReader: func(r *bufio.Reader, maxWindow int64) (io.ReadCloser, error) {
+			zr, err := xz.ReaderConfig{SingleStream: true, DictCap: dictCap(maxWindow)}.NewReader(r)
 			if err != nil {
 				return nil, err
 			}
@@ -90,8 +98,15 @@ var codecs = map[string]codec{
 		},
 	},
 	"zstd": {
-		newReader: func(r *bufio.Reader) (io.ReadCloser, error) {
-			zr, err := zstd.NewReader(r, zstd.WithDecoderMultistream(false))
+		newReader: func(r *bufio.Reader, maxWindow int64) (io.ReadCloser, error) {
+			opts := []zstd.DOption{zstd.WithDecoderMultistream(false)}
+			if maxWindow > 0 {
+				// Of a stream, the memory limit, of 64 GiB by default,
+				// caps only the window.
+				w := uint64(min(max(maxWindow, zstd.MinWindowSize), maxZstdWindow))
+				opts = append(opts, zstd.WithDecoderMaxWindow(w), zstd.WithDecoderMaxMemory(w))
+			}
+			zr, err := zstd.NewReader(r, opts...)
 			if err != nil {
 				return nil, err
 			}
@@ -99,6 +114,21 @@ var codecs = map[string]codec{
 		},
 		end: zstdFrameEnd,
 	},
+}
+
+// maxDictCap is the largest dictionary lzma and xz declare, of an int.
+const maxDictCap = int(min(lzma.MaxDictCap, math.MaxInt))
+
+// maxZstdWindow is the largest window zstd's decoder takes.
+const maxZstdWindow = 1<<41 + 7<<38
+
+// dictCap returns the limit of an lzma or xz dictionary maxWindow sets
+// (see Options.MaxWindow), or 0 for none.
+func dictCap(maxWindow int64) int {
+	if maxWindow <= 0 || maxWindow >= int64(maxDictCap) {
+		return 0
+	}
+	return max(int(maxWindow), lzma.MinDictCap)
 }
 
 // magics are the magic numbers of the compressions Linux supports, as checked
@@ -171,11 +201,17 @@ func (r contextReader) Read(p []byte) (int, error) {
 // start: unlike Decompress, it doesn't find where the stream ends, and may
 // read beyond it.
 func NewReader(r io.Reader, compression string) (io.ReadCloser, error) {
+	return NewReaderWith(r, compression, Options{})
+}
+
+// NewReaderWith is NewReader with the given options, of which it uses
+// MaxWindow.
+func NewReaderWith(r io.Reader, compression string, opts Options) (io.ReadCloser, error) {
 	c, err := getCodec(compression)
 	if err != nil {
 		return nil, err
 	}
-	return c.newReader(bufio.NewReader(r))
+	return c.newReader(bufio.NewReader(r), opts.MaxWindow)
 }
 
 // Decompress decompresses the single stream of the given compression (one
@@ -184,6 +220,12 @@ func NewReader(r io.Reader, compression string) (io.ReadCloser, error) {
 // where what follows it in an initrd starts. It stops with the cause of
 // ctx once ctx is done.
 func Decompress(ctx context.Context, r io.ReaderAt, size, offset int64, compression string, w io.Writer) (int64, error) {
+	return DecompressWith(ctx, r, size, offset, compression, w, Options{})
+}
+
+// DecompressWith is Decompress with the given options, of which it uses
+// MaxWindow.
+func DecompressWith(ctx context.Context, r io.ReaderAt, size, offset int64, compression string, w io.Writer, opts Options) (int64, error) {
 	c, err := getCodec(compression)
 	if err != nil {
 		return 0, err
@@ -202,7 +244,7 @@ func Decompress(ctx context.Context, r io.ReaderAt, size, offset int64, compress
 	// minus those still buffered.
 	cr := &countingReader{r: io.NewSectionReader(r, offset, size-offset)}
 	br := bufio.NewReader(cr)
-	zr, err := c.newReader(br)
+	zr, err := c.newReader(br, opts.MaxWindow)
 	if err != nil {
 		return 0, err
 	}

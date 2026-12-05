@@ -118,6 +118,12 @@ fails.
 `unpack.Unpacker.Unpack` keeps its context in the `unpack.Data` for each
 file. Keep that context active until you finish reading from the tree.
 
+A stream of lzma, xz or zstd declares the dictionary, or window, that
+decompressing it needs. It can be up to 4 GiB for lzma and xz, and larger
+for zstd. To limit the memory a stream may take, set `Options.MaxWindow`
+and call `ReadWith`. A stream that declares more then fails.
+`NewReaderWith` and `DecompressWith` take the same option.
+
 ## Stream boundaries
 
 The reader finds the end of each compressed stream, then skips any zero

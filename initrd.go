@@ -63,6 +63,15 @@ type Options struct {
 	// Initrd.StoppedAtODC. A compressed stream holding one is still
 	// decompressed whole, and its errors still fail ReadWith.
 	StopAtODC bool
+	// MaxWindow is the largest dictionary, or window, a stream compressed
+	// with lzma, xz or zstd may declare, as a limit of the memory
+	// decompressing it takes. A stream declaring a larger one fails, with
+	// an *lzma.ErrDictSize, or of zstd with zstd.ErrWindowSizeExceeded or
+	// zstd.ErrDecoderSizeExceeded. Zero, or less, leaves each
+	// decompressor's own default limit, of 2 GiB-1 for lzma, none for xz
+	// and 512 MiB for zstd. A limit beyond what a format can declare is
+	// none, and one below the least it can declare is that least.
+	MaxWindow int64
 }
 
 // Read parses the initrd in r, which has the given size. Each compressed
@@ -199,7 +208,7 @@ func readCompressed(ctx context.Context, r io.ReaderAt, size, offset int64, comp
 	// truncated one to only read on from there.
 	whole := int64(0)
 	for {
-		if end, err = Decompress(ctx, r, size, offset, compression, tmp); err != nil {
+		if end, err = DecompressWith(ctx, r, size, offset, compression, tmp, opts); err != nil {
 			return nil, false, err
 		}
 		var truncated bool

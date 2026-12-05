@@ -10,10 +10,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"slices"
 	"strings"
 	"testing"
+
+	"pxy.se/go/compress/lzma"
+	"pxy.se/go/compress/zstd"
 
 	"pxy.se/go/initrd/cpio"
 )
@@ -345,5 +349,33 @@ func TestReadRAMDisk(t *testing.T) {
 	// Elsewhere than at the start, it's not one.
 	if _, err := read(rawArchive(t, fullEntry{cpio.Entry{Name: "f", Mode: 0o100644}, ""}), image(1024+56, 0x53, 0xef)); errors.Is(err, ErrRAMDisk) {
 		t.Errorf("after an archive: got %v", err)
+	}
+}
+
+// TestReadMaxWindow checks that with Options.MaxWindow, a stream of lzma,
+// xz or zstd declaring a larger dictionary, or window, of 8 MiB as each
+// writes by default, fails, and that one within it, or of no limit, is
+// read.
+func TestReadMaxWindow(t *testing.T) {
+	// Of more than a block of zstd's, which else writes a frame of a
+	// single segment, whose window is its size.
+	arc := archive(t, "a", strings.Repeat("x", 300<<10))
+	for _, compression := range []string{"lzma", "xz", "zstd"} {
+		data := compressed(t, compression, arc)
+		for _, maxWindow := range []int64{1 << 20, 8 << 20, math.MaxInt64} {
+			_, err := ReadWith(context.Background(), bytes.NewReader(data), int64(len(data)), newMemTemp, Options{MaxWindow: maxWindow})
+			_, dictErr := errors.AsType[*lzma.ErrDictSize](err)
+			limited := dictErr || errors.Is(err, zstd.ErrWindowSizeExceeded) || errors.Is(err, zstd.ErrDecoderSizeExceeded)
+			if want := maxWindow < 8<<20; limited != want || (!want && err != nil) {
+				t.Errorf("%s, limit %d: got %v", compression, maxWindow, err)
+			}
+			z, err := NewReaderWith(bytes.NewReader(data), compression, Options{MaxWindow: maxWindow})
+			if err == nil {
+				_, err = io.ReadAll(z)
+			}
+			if (err == nil) != (maxWindow >= 8<<20) {
+				t.Errorf("%s, limit %d, NewReaderWith: got %v", compression, maxWindow, err)
+			}
+		}
 	}
 }
