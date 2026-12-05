@@ -26,8 +26,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/ulikunitz/xz"
-	"github.com/ulikunitz/xz/lzma"
+	"pxy.se/go/compress/lzma"
+	"pxy.se/go/compress/xz"
 )
 
 // Error is an error Linux would report, failing the unpacking.

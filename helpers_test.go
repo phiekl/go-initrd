@@ -17,15 +17,15 @@ import (
 	"strings"
 	"testing"
 
-	dsnetbzip2 "github.com/dsnet/compress/bzip2"
-	"github.com/klauspost/compress/zstd"
-	"github.com/pierrec/lz4/v4"
-	"github.com/ulikunitz/xz"
-	"github.com/ulikunitz/xz/lzma"
+	"pxy.se/go/compress/bzip2"
+	"pxy.se/go/compress/lz4"
+	"pxy.se/go/compress/lzma"
+	"pxy.se/go/compress/lzo"
+	"pxy.se/go/compress/xz"
+	"pxy.se/go/compress/zstd"
 
 	"pxy.se/go/initrd/cpio"
 	"pxy.se/go/initrd/internal/testtools"
-	"pxy.se/go/initrd/lzo"
 )
 
 // archive returns a cpio archive of files with the given names and contents.
@@ -92,7 +92,7 @@ func compressed(t testing.TB, compression string, data []byte) []byte {
 	var err error
 	switch compression {
 	case "bzip2":
-		w, err = dsnetbzip2.NewWriter(&b, nil)
+		w = bzip2.NewWriter(&b)
 	case "gzip":
 		w = gzip.NewWriter(&b)
 	case "lz4":

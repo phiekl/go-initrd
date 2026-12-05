@@ -7,7 +7,6 @@ package initrd
 import (
 	"bufio"
 	"bytes"
-	"compress/bzip2"
 	"compress/gzip"
 	"context"
 	"encoding/binary"
@@ -17,12 +16,12 @@ import (
 	"maps"
 	"slices"
 
-	"github.com/klauspost/compress/zstd"
-	"github.com/pierrec/lz4/v4"
-	"github.com/ulikunitz/xz"
-	"github.com/ulikunitz/xz/lzma"
-
-	"pxy.se/go/initrd/lzo"
+	"pxy.se/go/compress/bzip2"
+	"pxy.se/go/compress/lz4"
+	"pxy.se/go/compress/lzma"
+	"pxy.se/go/compress/lzo"
+	"pxy.se/go/compress/xz"
+	"pxy.se/go/compress/zstd"
 )
 
 // A codec decompresses one compression format.
@@ -39,8 +38,9 @@ type codec struct {
 var codecs = map[string]codec{
 	"bzip2": {
 		newReader: func(r *bufio.Reader) (io.ReadCloser, error) {
-			src := &bzip2Source{r: r}
-			return &bzip2Reader{bzip2.NewReader(src), src}, nil
+			zr := bzip2.NewReader(r)
+			zr.Multistream(false)
+			return io.NopCloser(zr), nil
 		},
 	},
 	"gzip": {
@@ -56,7 +56,9 @@ var codecs = map[string]codec{
 	},
 	"lz4": {
 		newReader: func(r *bufio.Reader) (io.ReadCloser, error) {
-			return io.NopCloser(lz4.NewReader(r)), nil
+			zr := lz4.NewReader(r)
+			zr.Multistream(false)
+			return io.NopCloser(zr), nil
 		},
 		end: lz4LegacyEnd,
 	},
@@ -84,12 +86,12 @@ var codecs = map[string]codec{
 			if err != nil {
 				return nil, err
 			}
-			return &xzReader{zr, r}, nil
+			return io.NopCloser(zr), nil
 		},
 	},
 	"zstd": {
 		newReader: func(r *bufio.Reader) (io.ReadCloser, error) {
-			zr, err := zstd.NewReader(r, zstd.WithDecoderConcurrency(1))
+			zr, err := zstd.NewReader(r, zstd.WithDecoderMultistream(false))
 			if err != nil {
 				return nil, err
 			}
@@ -212,106 +214,6 @@ func Decompress(ctx context.Context, r io.ReaderAt, size, offset int64, compress
 		end = offset + cr.n - int64(br.Buffered())
 	}
 	return end, nil
-}
-
-// xzReader reads a single xz stream. The xz reader reads exactly the stream,
-// except for a byte to check that no data follows, which xzReader unreads.
-type xzReader struct {
-	*xz.Reader
-	src *bufio.Reader
-}
-
-func (r *xzReader) Read(p []byte) (int, error) {
-	n, err := r.Reader.Read(p)
-	// The error isn't exported.
-	if err != nil && err.Error() == "xz: unexpected data after stream" {
-		if err := r.src.UnreadByte(); err != nil {
-			return n, err
-		}
-		return n, io.EOF
-	}
-	return n, err
-}
-
-func (r *xzReader) Close() error { return nil }
-
-// bzip2Reader reads a single bzip2 stream with the standard library's reader,
-// which reads exactly the stream, except that it continues with any following
-// stream, and fails on any other following data after reading two bytes of
-// it. With bzip2Source, it stops at a following stream, and the two bytes are
-// unread.
-type bzip2Reader struct {
-	io.Reader
-	src *bzip2Source
-}
-
-var errBzip2Following = bzip2.StructuralError("bad magic value in continuation file")
-
-func (r *bzip2Reader) Read(p []byte) (int, error) {
-	n, err := r.Reader.Read(p)
-	if err == errBzip2Following {
-		r.src.held -= 2
-		err = io.EOF
-	}
-	if err == io.EOF {
-		_, err := r.src.r.Discard(r.src.held)
-		r.src.held = 0
-		if err != nil {
-			return n, err
-		}
-	}
-	return n, err
-}
-
-func (r *bzip2Reader) Close() error { return nil }
-
-// bzip2Source is the source of a bzip2Reader. It holds back the last two
-// bytes read in the buffer (so that they can be unread), and ends before the
-// start of a bzip2 stream (its header and the magic number of a block or of
-// the end of the stream) not at the start of the source.
-type bzip2Source struct {
-	r    *bufio.Reader
-	held int // the number of bytes read, but not discarded from r
-	read bool
-}
-
-// bzip2Start reports whether p starts with the start of a bzip2 stream.
-func bzip2Start(p []byte) bool {
-	if len(p) < 10 || !bytes.HasPrefix(p, []byte("BZh")) || p[3] < '1' || p[3] > '9' {
-		return false
-	}
-	magic := string(p[4:10])
-	return magic == "1AY&SY" || magic == "\x17rE8P\x90"
-}
-
-func (s *bzip2Source) ReadByte() (byte, error) {
-	p, err := s.r.Peek(s.held + 10)
-	if len(p) <= s.held {
-		return 0, err
-	}
-	if s.read && bzip2Start(p[s.held:]) {
-		return 0, io.EOF
-	}
-	b := p[s.held]
-	s.read = true
-	if s.held++; s.held > 2 {
-		s.r.Discard(1)
-		s.held--
-	}
-	return b, nil
-}
-
-// Read is only there for the io.Reader interface: as an io.ByteReader,
-// bzip2Source is only read by ReadByte.
-func (s *bzip2Source) Read(p []byte) (int, error) {
-	for i := range p {
-		b, err := s.ReadByte()
-		if err != nil {
-			return i, err
-		}
-		p[i] = b
-	}
-	return len(p), nil
 }
 
 // errTruncated is returned for streams cut short by the end of the file.

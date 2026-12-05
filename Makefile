@@ -16,7 +16,6 @@ FUZZTIME ?= 10s
 FUZZMINIMIZETIME ?= 5s
 # Each fuzz test as package:name, as go test fuzzes one at a time.
 FUZZ_TESTS := \
-	lzo:FuzzReader lzo:FuzzDecompress1x lzo:FuzzCompress1x \
 	cpio:FuzzRead cpio:FuzzReadFields .:FuzzRead unpack:FuzzUnpack \
 	unpack:FuzzModel
 # All are run, failing at the end if any failed.

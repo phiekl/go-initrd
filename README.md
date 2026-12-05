@@ -75,7 +75,6 @@ func listArchives(ctx context.Context, path string) error {
   counted from 0, with expressions such as `1`, `0,2`, `2-` or `-3`.
 - `cpio` reads the newc, crc and odc formats, and writes newc and crc. It
   reads names, padding and trailers as Linux does.
-- `lzo` reads and writes lzop data, the lzo format Linux takes.
 - `unpack` applies archive entries to a directory tree as Linux unpacks them
   into its rootfs. It resolves each path anew, following parent symlinks, and
   removes existing entries of a different type. A trailer resets hard link
@@ -125,13 +124,10 @@ The reader finds the end of each compressed stream, then skips any zero
 padding before looking for the next part. `TestDecompressEnd` checks the
 exact end offsets.
 
-- gzip and lzma read through `io.ByteReader` without consuming later data.
-  xz reads one extra byte to check for trailing data, which `xzReader`
-  unreads. The standard bzip2 reader continues into later streams and reads
-  two bytes before rejecting other data. `bzip2Source` stops before another
-  stream and keeps those bytes for unreading.
-- lzop reads exactly one stream. zstd and legacy lz4 need separate parsers,
-  `zstdFrameEnd` and `lz4LegacyEnd`, to bound their readers. Legacy lz4 ends
+- gzip, bzip2, lzma, lzop and xz read through `io.ByteReader` one stream
+  and no byte past its end, as does zstd one frame. `zstdFrameEnd` finds a
+  frame's end beforehand, to report truncated frames.
+- Legacy lz4 has no end marker. `lz4LegacyEnd` bounds its reader, as it ends
   at the end of the data or at zero padding.
 
 ## Testing
@@ -154,6 +150,7 @@ links, symlinks, devices and multiple archives, compressed or uncompressed.
 
 ## Conventions
 
-Copy code only when no suitable dependency exists, as with lzo, and keep its
-copyright notices and license. Return errors for expected failures. A panic
-means there is a bug.
+Compression formats other than gzip come from `pxy.se/go/compress`. Copy
+code only when no suitable dependency exists, and keep its copyright notices
+and license. Return errors for expected failures. A panic means there is a
+bug.
