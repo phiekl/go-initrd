@@ -67,7 +67,8 @@ type Options struct {
 	// with lzma, xz or zstd may declare, as a limit of the memory
 	// decompressing it takes. A stream declaring a larger one fails, with
 	// an *lzma.ErrDictSize, or of zstd with zstd.ErrWindowSizeExceeded or
-	// zstd.ErrDecoderSizeExceeded. Zero, or less, leaves each
+	// zstd.ErrDecoderSizeExceeded. A damaged zstd block that exceeds its
+	// size limit returns none of these. Zero, or less, leaves each
 	// decompressor's own default limit, of 2 GiB-1 for lzma, none for xz
 	// and 512 MiB for zstd. A limit beyond what a format can declare is
 	// none, and one below the least it can declare is that least.

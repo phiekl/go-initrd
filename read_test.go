@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"pxy.se/go/compress/lzma"
 	"pxy.se/go/compress/zstd"
@@ -379,3 +380,95 @@ func TestReadMaxWindow(t *testing.T) {
 		}
 	}
 }
+
+// TestReadZstdBlockTooLarge checks that a damaged zstd frame with a block
+// larger than its window, or than the 128 KiB of any block, doesn't fail
+// with the errors that Options.MaxWindow documents, and that a frame with a
+// window over the limit does, also after a skippable frame.
+func TestReadZstdBlockTooLarge(t *testing.T) {
+	// A frame of a raw block of 2 KiB, or of an RLE block of 129 KiB, in the
+	// window that the descriptor declares.
+	raw := func(descriptor byte) []byte {
+		return append([]byte{0x28, 0xb5, 0x2f, 0xfd, 0, descriptor, 0x01, 0x40, 0}, make([]byte, 2<<10)...)
+	}
+	rle := func(descriptor byte) []byte {
+		return []byte{0x28, 0xb5, 0x2f, 0xfd, 0, descriptor, 0x03, 0x20, 0x10, 0}
+	}
+	skippable := []byte{0x50, 0x2a, 0x4d, 0x18, 3, 0, 0, 0, 'x', 'y', 'z'}
+	for _, c := range []struct {
+		name      string
+		data      []byte
+		maxWindow int64
+		limited   bool
+	}{
+		{"window of 1 KiB, of no limit", raw(0), 0, false},
+		{"window of 1 KiB, of a limit of 1 KiB", raw(0), 1 << 10, false},
+		{"window of 1 KiB, of a limit of 1 MiB", raw(0), 1 << 20, false},
+		{"window of 2 MiB, of a limit of 1 MiB", raw(11 << 3), 1 << 20, true},
+		{"window of 1 GiB, of no limit", raw(20 << 3), 0, true},
+		{"block of 129 KiB, of a limit of 1 MiB", rle(10 << 3), 1 << 20, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			check := func(what string, err error) {
+				t.Helper()
+				limited := errors.Is(err, zstd.ErrWindowSizeExceeded) || errors.Is(err, zstd.ErrDecoderSizeExceeded)
+				if limited != c.limited || errors.Is(err, errZstdBlock) == c.limited {
+					t.Errorf("%s: got %v", what, err)
+				}
+			}
+			opts := Options{MaxWindow: c.maxWindow}
+			_, err := ReadWith(context.Background(), bytes.NewReader(c.data), int64(len(c.data)), newMemTemp, opts)
+			check("ReadWith", err)
+			for _, data := range [][]byte{c.data, slices.Concat(skippable, skippable, c.data)} {
+				z, err := NewReaderWith(bytes.NewReader(data), "zstd", opts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = io.ReadAll(z)
+				check("NewReaderWith", err)
+				if err := z.Close(); err != nil {
+					t.Error(err)
+				}
+			}
+		})
+	}
+}
+
+// TestNewReaderZstdShort checks that a zstd frame shorter than the longest
+// header is read without waiting for what follows it, as in a pipe, where an
+// error follows here, and that nothing is read before the first Read, or by
+// one of no bytes.
+func TestNewReaderZstdShort(t *testing.T) {
+	stop := errors.New("read past the frame")
+	// A raw block of one byte.
+	frame := []byte{0x28, 0xb5, 0x2f, 0xfd, 0, 0, 0x09, 0, 0, 'a'}
+	skippable := []byte{0x50, 0x2a, 0x4d, 0x18, 0, 0, 0, 0}
+	for _, data := range [][]byte{frame, slices.Concat(skippable, frame)} {
+		read := false
+		start := readerFunc(func([]byte) (int, error) {
+			read = true
+			return 0, io.EOF
+		})
+		z, err := NewReader(io.MultiReader(start, bytes.NewReader(data), iotest.ErrReader(stop)), "zstd")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n, err := z.Read(nil); n != 0 || err != nil {
+			t.Errorf("reading no bytes: got %d, %v", n, err)
+		}
+		if read {
+			t.Error("NewReader, or reading no bytes, reads")
+		}
+		if got, err := io.ReadAll(z); err != nil || string(got) != "a" {
+			t.Errorf("got %q, %v", got, err)
+		}
+		if err := z.Close(); err != nil {
+			t.Error(err)
+		}
+	}
+}
+
+// readerFunc is a reader of what the function gives.
+type readerFunc func([]byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }

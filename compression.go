@@ -98,21 +98,8 @@ var codecs = map[string]codec{
 		},
 	},
 	"zstd": {
-		newReader: func(r *bufio.Reader, maxWindow int64) (io.ReadCloser, error) {
-			opts := []zstd.DOption{zstd.WithDecoderMultistream(false)}
-			if maxWindow > 0 {
-				// Of a stream, the memory limit, of 64 GiB by default,
-				// caps only the window.
-				w := uint64(min(max(maxWindow, zstd.MinWindowSize), maxZstdWindow))
-				opts = append(opts, zstd.WithDecoderMaxWindow(w), zstd.WithDecoderMaxMemory(w))
-			}
-			zr, err := zstd.NewReader(r, opts...)
-			if err != nil {
-				return nil, err
-			}
-			return zr.IOReadCloser(), nil
-		},
-		end: zstdFrameEnd,
+		newReader: newZstdReader,
+		end:       zstdFrameEnd,
 	},
 }
 
@@ -296,6 +283,96 @@ func lz4LegacyEnd(r io.ReaderAt, size, offset int64) (int64, error) {
 		return 0, errTruncated
 	}
 	return offset, nil
+}
+
+// newZstdReader is the newReader of zstd.
+func newZstdReader(r *bufio.Reader, maxWindow int64) (io.ReadCloser, error) {
+	// The decoder's default limit.
+	limit := uint64(zstd.MaxWindowSize)
+	opts := []zstd.DOption{zstd.WithDecoderMultistream(false)}
+	if maxWindow > 0 {
+		// Of a stream, the memory limit, of 64 GiB by default, caps only
+		// the window.
+		limit = uint64(min(max(maxWindow, zstd.MinWindowSize), maxZstdWindow))
+		opts = append(opts, zstd.WithDecoderMaxWindow(limit), zstd.WithDecoderMaxMemory(limit))
+	}
+	zr, err := zstd.NewReader(r, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return &zstdReader{ReadCloser: zr.IOReadCloser(), br: r, limit: limit}, nil
+}
+
+// errZstdBlock is returned for a damaged zstd block that is larger than the
+// window of its frame, or than the 128 KiB that any block can have.
+var errZstdBlock = errors.New("zstd block exceeds its size limit")
+
+// zstdReader reads one zstd frame. The decoder returns
+// zstd.ErrWindowSizeExceeded both for a window over the limit and for a
+// block that exceeds its size limit, and zstdReader returns errZstdBlock for
+// the latter.
+type zstdReader struct {
+	io.ReadCloser
+	br    *bufio.Reader
+	limit uint64
+	// started is set once the header was read, from br. inLimit is then set
+	// if its window is within limit, and err if reading it failed.
+	started, inLimit bool
+	err              error
+}
+
+func (z *zstdReader) Read(p []byte) (int, error) {
+	// Reading no bytes doesn't wait for the header.
+	if !z.started && len(p) > 0 {
+		z.started = true
+		window, err := zstdWindow(z.br)
+		z.inLimit, z.err = window <= z.limit, err
+	}
+	if z.err != nil {
+		return 0, z.err
+	}
+	n, err := z.ReadCloser.Read(p)
+	if z.inLimit && errors.Is(err, zstd.ErrWindowSizeExceeded) {
+		err = errZstdBlock
+	}
+	return n, err
+}
+
+// zstdWindow returns the window that the header of the first zstd frame in
+// r declares. It reads the skippable frames before that frame, and leaves
+// the frame itself in r. It waits for no more than the header, as r may
+// have nothing after a short frame for now, or fail there.
+func zstdWindow(r *bufio.Reader) (uint64, error) {
+	for n := 1; ; n++ {
+		b, err := r.Peek(n)
+		if err == io.EOF && n > 1 {
+			err = io.ErrUnexpectedEOF
+		}
+		if err != nil {
+			return 0, err
+		}
+		var h zstd.Header
+		err = h.Decode(b)
+		switch {
+		case err == io.ErrUnexpectedEOF:
+			// The header is longer.
+		case err != nil:
+			return 0, err
+		case h.Skippable:
+			_, err := io.CopyN(io.Discard, r, int64(h.HeaderSize)+int64(h.SkippableSize))
+			if err == io.EOF {
+				err = io.ErrUnexpectedEOF
+			}
+			if err != nil {
+				return 0, err
+			}
+			n = 0
+		case h.SingleSegment:
+			return h.FrameContentSize, nil
+		default:
+			return h.WindowSize, nil
+		}
+	}
 }
 
 // zstdFrameEnd returns the offset of the end of the zstd frame at the given
